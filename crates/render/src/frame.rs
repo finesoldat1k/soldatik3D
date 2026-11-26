@@ -23,6 +23,22 @@ pub enum DebugView {
     Lit = 0,
     Normals = 1,
     Depth = 2,
+    /// Screen-space reflections raw output
+    SSR = 3,
+    /// TAA velocity buffer (motion vectors)
+    TAAVelocity = 4,
+    /// CSM cascade splits visualization
+    CSMSplits = 5,
+    /// Auto-exposure histogram/luminance
+    ExposureHistogram = 6,
+    /// Volumetric lighting buffer
+    Volumetric = 7,
+    /// Shadow map depth
+    ShadowMap = 8,
+    /// SSAO raw
+    SSAO = 9,
+    /// Bloom bright pass
+    Bloom = 10,
 }
 
 impl DebugView {

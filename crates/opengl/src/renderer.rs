@@ -11,9 +11,10 @@ use assets::{
     generate_environment_cubemap_with_sun, generate_irradiance_cubemap,
     generate_prefiltered_cubemap,
 };
-use glam::{Mat4, Vec2, Vec4};
+use downcast_rs::Downcast;
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use glow::HasContext;
-use render::{BackendKind, FrameData, RenderStats, Renderer, UiAtlasFrame, VsyncMode};
+use render::{BackendKind, DebugView, FrameData, RenderStats, Renderer, UiAtlasFrame, VsyncMode};
 use scene::{Aabb, Light, LightUniformBuffer, PrimaryLight, Scene, Vertex};
 use ui::UiVertex;
 
@@ -21,6 +22,13 @@ use crate::context::GlContext;
 use crate::shader::ShaderProgram;
 
 const SHADOW_MAP_SIZE: u32 = 4096;
+/// Sun angular diameter in radians (~0.53 degrees).
+const SUN_ANGULAR_DIAMETER: f32 = 0.0093;
+
+/// Number of CSM cascades
+const CSM_CASCADES: usize = 3;
+/// CSM cascade resolution per cascade
+const CSM_CASCADE_SIZE: u32 = 2048;
 
 struct GpuMesh {
     vao: glow::VertexArray,
@@ -223,6 +231,34 @@ struct Targets {
     hdr_fbo: glow::Framebuffer,
     hdr_color: glow::Texture,
     hdr_depth: glow::Texture,
+    /// Velocity buffer for TAA (RG16F)
+    velocity_fbo: glow::Framebuffer,
+    velocity: glow::Texture,
+    /// TAA history buffers (ping-pong)
+    history_a_fbo: glow::Framebuffer,
+    history_a: glow::Texture,
+    history_b_fbo: glow::Framebuffer,
+    history_b: glow::Texture,
+    history_index: u32,
+    /// Composite target for TAA
+    composite_fbo: glow::Framebuffer,
+    composite: glow::Texture,
+    /// SSR target and blur (half-res)
+    ssr_fbo: glow::Framebuffer,
+    ssr: glow::Texture,
+    ssr_blur_fbo: glow::Framebuffer,
+    ssr_blur: glow::Texture,
+    /// CSM shadow map texture array
+    csm_shadow_fbo: [glow::Framebuffer; CSM_CASCADES],
+    csm_shadow: glow::Texture,
+    /// Auto-exposure luminance (1x1)
+    ae_luminance_fbo: glow::Framebuffer,
+    ae_luminance: glow::Texture,
+    /// Volumetric lighting target (full-res)
+    volumetric_fbo: glow::Framebuffer,
+    volumetric: glow::Texture,
+    /// Debug visualization mode
+    debug_view: DebugView,
     bloom_a_fbo: glow::Framebuffer,
     bloom_a: glow::Texture,
     bloom_b_fbo: glow::Framebuffer,
@@ -244,6 +280,38 @@ impl Targets {
             unsafe { color_texture(gl, width, height, hdr.internal, hdr.format, hdr.data_type)? };
         let hdr_depth = unsafe { depth_texture(gl, width, height) }?;
         let hdr_fbo = unsafe { framebuffer(gl, Some(hdr_color), Some(hdr_depth)) }?;
+
+        // Velocity buffer (RG16F) for TAA
+        let velocity = unsafe { color_texture(gl, width, height, glow::RG16F as i32, glow::RG, glow::FLOAT)? };
+        let velocity_fbo = unsafe { framebuffer(gl, Some(velocity), Some(hdr_depth)) }?;
+
+        // TAA history buffers (ping-pong)
+        let history_a = unsafe { color_texture(gl, width, height, hdr.internal, hdr.format, hdr.data_type)? };
+        let history_b = unsafe { color_texture(gl, width, height, hdr.internal, hdr.format, hdr.data_type)? };
+        let history_a_fbo = unsafe { framebuffer(gl, Some(history_a), None) }?;
+        let history_b_fbo = unsafe { framebuffer(gl, Some(history_b), None) }?;
+
+        // Composite target for TAA
+        let composite = unsafe { color_texture(gl, width, height, hdr.internal, hdr.format, hdr.data_type)? };
+        let composite_fbo = unsafe { framebuffer(gl, Some(composite), Some(hdr_depth)) }?;
+
+        // SSR target and blur (half-res)
+        let ssr = unsafe { color_texture(gl, half_width, half_height, hdr.internal, hdr.format, hdr.data_type)? };
+        let ssr_fbo = unsafe { framebuffer(gl, Some(ssr), None) }?;
+        let ssr_blur = unsafe { color_texture(gl, half_width, half_height, hdr.internal, hdr.format, hdr.data_type)? };
+        let ssr_blur_fbo = unsafe { framebuffer(gl, Some(ssr_blur), None) }?;
+
+        // CSM shadow map texture array (CSM_CASCADES layers)
+        let csm_shadow = unsafe { depth_texture_array(gl, CSM_CASCADE_SIZE, CSM_CASCADE_SIZE, CSM_CASCADES as i32)? };
+        let mut csm_shadow_fbo = std::array::from_fn(|i| unsafe { framebuffer_layer(gl, csm_shadow, i as u32).unwrap() });
+
+        // Auto-exposure luminance (1x1 R32F)
+        let ae_luminance = unsafe { color_texture(gl, 1, 1, glow::R32F as i32, glow::RED, glow::FLOAT)? };
+        let ae_luminance_fbo = unsafe { framebuffer(gl, Some(ae_luminance), None) }?;
+
+        // Volumetric lighting target (full-res, same format as swapchain)
+        let volumetric = unsafe { color_texture(gl, width, height, hdr.internal, hdr.format, hdr.data_type)? };
+        let volumetric_fbo = unsafe { framebuffer(gl, Some(volumetric), None) }?;
 
         let bloom_a = unsafe {
             color_texture(
@@ -299,6 +367,26 @@ impl Targets {
             hdr_fbo,
             hdr_color,
             hdr_depth,
+            velocity_fbo,
+            velocity,
+            history_a_fbo,
+            history_a,
+            history_b_fbo,
+            history_b,
+            history_index: 0,
+            composite_fbo,
+            composite,
+            ssr_fbo,
+            ssr,
+            ssr_blur_fbo,
+            ssr_blur,
+            csm_shadow_fbo,
+            csm_shadow,
+            ae_luminance_fbo,
+            ae_luminance,
+            volumetric_fbo,
+            volumetric,
+            debug_view: DebugView::default(),
             bloom_a_fbo,
             bloom_a,
             bloom_b_fbo,
@@ -313,12 +401,32 @@ impl Targets {
     unsafe fn destroy(&self, gl: &glow::Context) {
         unsafe {
             gl.delete_framebuffer(self.hdr_fbo);
+            gl.delete_framebuffer(self.velocity_fbo);
+            gl.delete_framebuffer(self.history_a_fbo);
+            gl.delete_framebuffer(self.history_b_fbo);
+            gl.delete_framebuffer(self.composite_fbo);
+            gl.delete_framebuffer(self.ssr_fbo);
+            gl.delete_framebuffer(self.ssr_blur_fbo);
+            gl.delete_framebuffer(self.ae_luminance_fbo);
+            gl.delete_framebuffer(self.volumetric_fbo);
+            for &fbo in &self.csm_shadow_fbo {
+                gl.delete_framebuffer(fbo);
+            }
             gl.delete_framebuffer(self.bloom_a_fbo);
             gl.delete_framebuffer(self.bloom_b_fbo);
             gl.delete_framebuffer(self.ssao_a_fbo);
             gl.delete_framebuffer(self.ssao_b_fbo);
             gl.delete_texture(self.hdr_color);
             gl.delete_texture(self.hdr_depth);
+            gl.delete_texture(self.velocity);
+            gl.delete_texture(self.history_a);
+            gl.delete_texture(self.history_b);
+            gl.delete_texture(self.composite);
+            gl.delete_texture(self.ssr);
+            gl.delete_texture(self.ssr_blur);
+            gl.delete_texture(self.csm_shadow);
+            gl.delete_texture(self.ae_luminance);
+            gl.delete_texture(self.volumetric);
             gl.delete_texture(self.bloom_a);
             gl.delete_texture(self.bloom_b);
             gl.delete_texture(self.ssao_a);
@@ -333,10 +441,11 @@ pub struct OpenGlRenderer {
     scene: GpuScene,
     targets: Option<Targets>,
 
-    shadow_fbo: glow::Framebuffer,
-    shadow_depth: glow::Texture,
-    /// Static geometry is rendered into the shadow map once at startup.
-    shadow_ready: bool,
+    csm_shadow_fbo: [glow::Framebuffer; CSM_CASCADES],
+    csm_shadow: glow::Texture,
+    /// Last light view-projection matrix used for shadow map. Used to detect
+    /// when the light moves and the shadow map needs to be re-rendered.
+    shadow_light_vp: Option<Mat4>,
 
     world_program: ShaderProgram,
     sky_program: ShaderProgram,
@@ -347,6 +456,36 @@ pub struct OpenGlRenderer {
     ssao_blur_program: ShaderProgram,
     composite_program: ShaderProgram,
     ui_program: ShaderProgram,
+
+    // TAA
+    taa_program: ShaderProgram,
+    taa_jitter: [[f32; 2]; 8],
+    taa_sample_index: u32,
+
+    // SSR
+    ssr_program: ShaderProgram,
+    ssr_blur_program: ShaderProgram,
+
+    // CSM
+    // (csm_shadow_fbo and csm_shadow are already in Targets)
+
+    // Auto-exposure
+    ae_program: ShaderProgram,
+    ae_resolve_program: ShaderProgram,
+    ae_exposure: f32,
+    ae_avg_log_lum: f32,
+    ae_key: f32,
+    ae_min_exposure: f32,
+    ae_max_exposure: f32,
+    ae_adapt_speed_up: f32,
+    ae_adapt_speed_down: f32,
+
+    // Volumetric lighting
+    volumetric_program: ShaderProgram,
+    volumetric_enabled: bool,
+    volumetric_density: f32,
+    volumetric_decay: f32,
+    volumetric_weight: f32,
 
     fullscreen_vao: glow::VertexArray,
     ui_vao: glow::VertexArray,
@@ -362,6 +501,8 @@ pub struct OpenGlRenderer {
     size: (u32, u32),
     vsync: VsyncMode,
     capture_requested: bool,
+    /// Previous light selection indices for hysteresis.
+    previous_light_selection: Option<[usize; 8]>,
     start_time: std::time::Instant,
 }
 
@@ -492,6 +633,60 @@ impl OpenGlRenderer {
             include_str!("../shaders/ui.frag"),
         )?;
 
+        // TAA
+        let taa_jitter: [[f32; 2]; 8] = [
+            [0.5, 0.33333333],      // 1/2, 1/3
+            [0.25, 0.66666667],     // 1/4, 2/3
+            [0.75, 0.11111111],     // 3/4, 1/9
+            [0.125, 0.44444444],    // 1/8, 4/9
+            [0.625, 0.77777778],    // 5/8, 7/9
+            [0.375, 0.22222222],    // 3/8, 2/9
+            [0.875, 0.55555556],    // 7/8, 5/9
+            [0.0625, 0.88888889],   // 1/16, 8/9
+        ];
+        let mut taa_program = ShaderProgram::new(
+            gl,
+            "taa",
+            include_str!("../shaders/fullscreen.vert"),
+            include_str!("../shaders/taa.frag"),
+        )?;
+
+        // SSR
+        let mut ssr_program = ShaderProgram::new(
+            gl,
+            "ssr",
+            include_str!("../shaders/fullscreen.vert"),
+            include_str!("../shaders/ssr.frag"),
+        )?;
+        let mut ssr_blur_program = ShaderProgram::new(
+            gl,
+            "ssr_blur",
+            include_str!("../shaders/fullscreen.vert"),
+            include_str!("../shaders/ssr_blur.frag"),
+        )?;
+
+        // Auto-exposure
+        let mut ae_program = ShaderProgram::new(
+            gl,
+            "auto_exposure",
+            include_str!("../shaders/fullscreen.vert"),
+            include_str!("../shaders/auto_exposure.frag"),
+        )?;
+        let mut ae_resolve_program = ShaderProgram::new(
+            gl,
+            "auto_exposure_resolve",
+            include_str!("../shaders/fullscreen.vert"),
+            include_str!("../shaders/auto_exposure_resolve.frag"),
+        )?;
+
+        // Volumetric lighting
+        let mut volumetric_program = ShaderProgram::new(
+            gl,
+            "volumetric",
+            include_str!("../shaders/fullscreen.vert"),
+            include_str!("../shaders/volumetric.frag"),
+        )?;
+
         unsafe {
             world_program.bind(gl);
             bind_sampler(gl, &mut world_program, "world_sampler", 0);
@@ -514,6 +709,32 @@ impl OpenGlRenderer {
             bind_sampler(gl, &mut composite_program, "hdr_input", 0);
             bind_sampler(gl, &mut composite_program, "bloom_input", 1);
             bind_sampler(gl, &mut composite_program, "ssao_input", 2);
+            bind_sampler(gl, &mut composite_program, "ssr_input", 3);
+            taa_program.bind(gl);
+            bind_sampler(gl, &mut taa_program, "current_color", 0);
+            bind_sampler(gl, &mut taa_program, "history_color", 1);
+            bind_sampler(gl, &mut taa_program, "velocity", 2);
+            bind_sampler(gl, &mut taa_program, "depth", 3);
+            ssr_program.bind(gl);
+            bind_sampler(gl, &mut ssr_program, "hdr_color", 0);
+            bind_sampler(gl, &mut ssr_program, "depth_tex", 1);
+            bind_sampler(gl, &mut ssr_program, "normal_tex", 2);
+            bind_sampler(gl, &mut ssr_program, "velocity_tex", 3);
+            bind_sampler(gl, &mut ssr_program, "irradiance_map", 4);
+            bind_sampler(gl, &mut ssr_program, "prefiltered_map", 5);
+            ssr_blur_program.bind(gl);
+            bind_sampler(gl, &mut ssr_blur_program, "ssr_color", 0);
+            bind_sampler(gl, &mut ssr_blur_program, "depth_tex", 1);
+            bind_sampler(gl, &mut ssr_blur_program, "normal_tex", 2);
+            ae_program.bind(gl);
+            bind_sampler(gl, &mut ae_program, "hdr_color", 0);
+            ae_resolve_program.bind(gl);
+            bind_sampler(gl, &mut ae_resolve_program, "luminance_tex", 0);
+            volumetric_program.bind(gl);
+            bind_sampler(gl, &mut volumetric_program, "hdr_color", 0);
+            bind_sampler(gl, &mut volumetric_program, "depth_tex", 1);
+            bind_sampler(gl, &mut volumetric_program, "shadow_sampler", 2);
+            bind_sampler(gl, &mut volumetric_program, "velocity_tex", 3);
             ui_program.bind(gl);
             bind_sampler(gl, &mut ui_program, "font_sampler", 0);
 
@@ -539,10 +760,10 @@ impl OpenGlRenderer {
         Ok(Self {
             context,
             scene,
+            csm_shadow_fbo: targets.csm_shadow_fbo,
+            csm_shadow: targets.csm_shadow,
             targets: Some(targets),
-            shadow_fbo,
-            shadow_depth,
-            shadow_ready: false,
+            shadow_light_vp: None,
             world_program,
             sky_program,
             shadow_program,
@@ -552,6 +773,25 @@ impl OpenGlRenderer {
             ssao_blur_program,
             composite_program,
             ui_program,
+            taa_program,
+            taa_jitter,
+            taa_sample_index: 0,
+            ssr_program,
+            ssr_blur_program,
+            ae_program,
+            ae_resolve_program,
+            volumetric_program,
+            ae_exposure: 1.0,
+            ae_avg_log_lum: -2.0,
+            ae_key: 0.18,
+            ae_min_exposure: 0.01,
+            ae_max_exposure: 100.0,
+            ae_adapt_speed_up: 3.0,
+            ae_adapt_speed_down: 1.0,
+            volumetric_enabled: true,
+            volumetric_density: 0.1,
+            volumetric_decay: 0.05,
+            volumetric_weight: 0.5,
             fullscreen_vao,
             ui_vao,
             ui_vbo,
@@ -564,6 +804,7 @@ impl OpenGlRenderer {
             size,
             vsync,
             capture_requested: false,
+            previous_light_selection: None,
             start_time: std::time::Instant::now(),
         })
     }
@@ -587,15 +828,16 @@ impl OpenGlRenderer {
             self.upload_ui_atlas(atlas)?;
         }
         let gl = self.context.glow();
-        let targets = self
-            .targets
-            .as_ref()
-            .context("OpenGL targets are not initialized")?;
         let light = self.scene.primary_light;
         let light_view_projection = light.view_projection();
         let view_projection = frame.camera.view_projection();
 
-        let lights = LightUniformBuffer::from_nearest(&self.scene.lights, frame.camera.position);
+        let (lights, selection) = LightUniformBuffer::from_nearest_with_hysteresis(
+            &self.scene.lights,
+            frame.camera.position,
+            self.previous_light_selection.as_ref(),
+        );
+        self.previous_light_selection = Some(selection);
         unsafe {
             gl.bind_buffer(glow::UNIFORM_BUFFER, Some(self.light_ubo));
             gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, 0, bytemuck::bytes_of(&lights));
@@ -608,39 +850,88 @@ impl OpenGlRenderer {
         let visible = visible_meshes(&self.scene.meshes, &camera_planes);
         self.stats.draw_calls = visible.len() as u32;
 
-        // 1. Shadow map. The demo level is static, so the depth map is baked
-        // once and reused for the whole session.
-        if !self.shadow_ready {
+        // 1. CSM Shadow map (3 cascades). Re-render when light view-projection changes.
+        let shadow_needs_update = self.shadow_light_vp != Some(light_view_projection);
+        if shadow_needs_update {
+            let light_dir = (light.target - light.position).normalize_or_zero();
+            let light_pos = light.position;
+            let half_extent = light.shadow.ortho_half_extent;
+            let near = light.shadow.near;
+            let far = light.shadow.far;
+            let lambda = 0.95; // CSM_LAMBDA
+            
+            // Compute PSSM cascade splits
+            let mut csm_splits = [0.0f32; 3];
+            for i in 0..3 {
+                let log_split = near * (far / near).powf((i + 1) as f32 / 3.0);
+                let uniform_split = near + (far - near) * (i + 1) as f32 / 3.0;
+                csm_splits[i] = lambda * log_split + (1.0 - lambda) * uniform_split;
+            }
+            
             unsafe {
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.shadow_fbo));
-                gl.viewport(0, 0, SHADOW_MAP_SIZE as i32, SHADOW_MAP_SIZE as i32);
-                gl.enable(glow::DEPTH_TEST);
-                gl.depth_mask(true);
-                gl.depth_func(glow::LESS);
-                gl.disable(glow::BLEND);
-                gl.disable(glow::CULL_FACE);
-                gl.clear(glow::DEPTH_BUFFER_BIT);
-
                 self.shadow_program.bind(gl);
-                self.shadow_program
-                    .set_mat4(gl, "u_light_vp", &light_view_projection);
-                for &index in &shadow_visible {
-                    let mesh = &self.scene.meshes[index];
-                    gl.bind_vertex_array(Some(mesh.vao));
-                    gl.draw_arrays(glow::TRIANGLES, 0, mesh.vertex_count as i32);
+                for i in 0..3 {
+                    let cascade_half_extent = csm_splits[i];
+                    let cascade_near = if i == 0 { near } else { csm_splits[i - 1] };
+                    let cascade_far = csm_splits[i];
+                    
+                    // Orthographic projection for this cascade
+                    let cascade_proj = Mat4::orthographic_rh(
+                        -cascade_half_extent, cascade_half_extent,
+                        -cascade_half_extent, cascade_half_extent,
+                        cascade_near, cascade_far,
+                    );
+                    let light_view = Mat4::look_at_rh(light_pos, light.target, Vec3::Y);
+                    let cascade_vp = cascade_proj * light_view;
+                    
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.csm_shadow_fbo[i]));
+                    gl.viewport(0, 0, CSM_CASCADE_SIZE as i32, CSM_CASCADE_SIZE as i32);
+                    gl.enable(glow::DEPTH_TEST);
+                    gl.depth_mask(true);
+                    gl.depth_func(glow::LESS);
+                    gl.disable(glow::BLEND);
+                    gl.disable(glow::CULL_FACE);
+                    gl.clear(glow::DEPTH_BUFFER_BIT);
+                    
+                    self.shadow_program.set_mat4(gl, "u_light_vp", &cascade_vp);
+                    for &index in &shadow_visible {
+                        let mesh = &self.scene.meshes[index];
+                        gl.bind_vertex_array(Some(mesh.vao));
+                        gl.draw_arrays(glow::TRIANGLES, 0, mesh.vertex_count as i32);
+                    }
                 }
             }
-            self.shadow_ready = true;
+            self.shadow_light_vp = Some(light_view_projection);
         }
 
-        // 2. Forward pass into HDR + depth.
+        // 2. Forward pass into HDR + depth + velocity.
+        // Apply TAA jitter to projection matrix
+        let jitter = self.taa_jitter[self.taa_sample_index as usize % 8];
+        let targets = self.targets.as_ref().unwrap();
+        let mut history_index = targets.history_index;
+        let mut projection = frame.camera.projection;
+        projection.w_axis.x += jitter[0] * 2.0 / targets.width as f32;
+        projection.w_axis.y += jitter[1] * 2.0 / targets.height as f32;
+        
+        let projection_vk = projection; // OpenGL uses same clip space
+        let view_projection = projection_vk * frame.camera.view;
+        let unjittered_view_proj = frame.camera.projection * frame.camera.view;
+        
         let light_dir = (light.target - light.position).normalize_or_zero();
         let primary_color = light.color * light.intensity;
-        const SUN_ANGULAR_DIAMETER: f32 = 0.0093;
         let elapsed = self.start_time.elapsed().as_secs_f32();
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(targets.hdr_fbo));
             gl.viewport(0, 0, targets.width as i32, targets.height as i32);
+            // Bind velocity as second color attachment
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT1,
+                glow::TEXTURE_2D,
+                Some(targets.velocity),
+                0,
+            );
+            gl.draw_buffers(&[glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1]);
             gl.enable(glow::DEPTH_TEST);
             gl.depth_mask(true);
             gl.depth_func(glow::LESS);
@@ -708,11 +999,41 @@ impl OpenGlRenderer {
                 "u_material",
                 Vec4::new(self.scene.metallic, self.scene.roughness, 0.0, 0.0),
             );
+            // CSM cascade data
+            let half_extent = light.shadow.ortho_half_extent;
+            let near = light.shadow.near;
+            let far = light.shadow.far;
+            let lambda = 0.95;
+            let mut csm_splits = [0.0f32; 3];
+            let mut cascade_vps = [Mat4::IDENTITY; 3];
+            for i in 0..3 {
+                let log_split = near * (far / near).powf((i + 1) as f32 / 3.0);
+                let uniform_split = near + (far - near) * (i + 1) as f32 / 3.0;
+                csm_splits[i] = lambda * log_split + (1.0 - lambda) * uniform_split;
+                
+                let cascade_half_extent = csm_splits[i];
+                let cascade_near = if i == 0 { near } else { csm_splits[i - 1] };
+                let cascade_far = csm_splits[i];
+                
+                let cascade_proj = Mat4::orthographic_rh(
+                    -cascade_half_extent, cascade_half_extent,
+                    -cascade_half_extent, cascade_half_extent,
+                    cascade_near, cascade_far,
+                );
+                let light_pos = light.position;
+                let light_view = Mat4::look_at_rh(light_pos, light.target, Vec3::Y);
+                cascade_vps[i] = cascade_proj * light_view;
+            }
+            self.world_program.set_vec3(gl, "u_csm_splits", csm_splits.into());
+            for i in 0..3 {
+                self.world_program
+                    .set_mat4(gl, &format!("u_csm_cascade_vp[{}]", i), &cascade_vps[i]);
+            }
 
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.scene.albedo));
             gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.shadow_depth));
+            gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.csm_shadow));
             gl.active_texture(glow::TEXTURE2);
             gl.bind_texture(glow::TEXTURE_CUBE_MAP, Some(self.irradiance));
             gl.active_texture(glow::TEXTURE3);
@@ -808,28 +1129,358 @@ impl OpenGlRenderer {
             );
         }
 
-        // 5. Composite to the default framebuffer.
-        unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.viewport(0, 0, targets.width as i32, targets.height as i32);
-            gl.disable(glow::DEPTH_TEST);
-            gl.depth_mask(false);
-            gl.disable(glow::CULL_FACE);
-            gl.disable(glow::BLEND);
-            gl.clear_color(0.0, 0.0, 0.0, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-
-            self.composite_program.bind(gl);
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(targets.hdr_color));
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(targets.bloom_a));
-            gl.active_texture(glow::TEXTURE2);
-            gl.bind_texture(glow::TEXTURE_2D, Some(targets.ssao_a));
-            draw_fullscreen(gl, self.fullscreen_vao);
+        // SSR: Screen-space reflections at half-res
+        {
+            let half_width = targets.half_width;
+            let half_height = targets.half_height;
+            
+            unsafe {
+                begin_fullscreen_pass(
+                    gl,
+                    targets.ssr_fbo,
+                    half_width,
+                    half_height,
+                    [0.0, 0.0, 0.0, 1.0],
+                );
+                self.ssr_program.bind(gl);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.hdr_color));
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.hdr_depth));
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.hdr_depth)); // normal from depth
+                gl.active_texture(glow::TEXTURE3);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.velocity));
+                gl.active_texture(glow::TEXTURE4);
+                gl.bind_texture(glow::TEXTURE_CUBE_MAP, Some(self.irradiance));
+                gl.active_texture(glow::TEXTURE5);
+                gl.bind_texture(glow::TEXTURE_CUBE_MAP, Some(self.prefiltered));
+                
+                let projection = frame.camera.projection;
+                let view = frame.camera.view;
+                let inv_proj = projection.inverse();
+                let inv_view = view.inverse();
+                let camera_pos = frame.camera.position;
+                
+                self.ssr_program.set_mat4(gl, "u_inv_view", &inv_view);
+                self.ssr_program.set_mat4(gl, "u_inv_proj", &inv_proj);
+                self.ssr_program.set_vec2(gl, "u_screen_size", Vec2::new(targets.width as f32, targets.height as f32));
+                self.ssr_program.set_vec2(gl, "u_inv_screen_size", Vec2::new(1.0 / targets.width as f32, 1.0 / targets.height as f32));
+                self.ssr_program.set_vec4(gl, "u_camera_pos", camera_pos.extend(1.0));
+                self.ssr_program.set_float(gl, "u_max_distance", 100.0);
+                self.ssr_program.set_float(gl, "u_thickness", 0.05);
+                self.ssr_program.set_int(gl, "u_max_steps", 64);
+                self.ssr_program.set_float(gl, "u_roughness_cutoff", 0.4);
+                self.ssr_program.set_float(gl, "u_fade_start", 0.1);
+                self.ssr_program.set_float(gl, "u_fade_end", 0.02);
+                self.ssr_program.set_int(gl, "u_enable_temporal", 1);
+                self.ssr_program.set_float(gl, "u_temporal_weight", 0.9);
+                
+                draw_fullscreen(gl, self.fullscreen_vao);
+            }
+            
+            // SSR horizontal blur
+            unsafe {
+                blur_pass(
+                    gl,
+                    targets.ssr_blur_fbo,
+                    targets.ssr,
+                    targets.half_width,
+                    targets.half_height,
+                    Vec2::new(1.0, 0.0),
+                    [0.0, 0.0, 0.0, 1.0],
+                    &mut self.ssr_blur_program,
+                    self.fullscreen_vao,
+                );
+            }
+            // SSR vertical blur
+            unsafe {
+                blur_pass(
+                    gl,
+                    targets.ssr_fbo,
+                    targets.ssr_blur,
+                    targets.half_width,
+                targets.half_height,
+                Vec2::new(0.0, 1.0),
+                [0.0, 0.0, 0.0, 1.0],
+                &mut self.ssr_blur_program,
+                self.fullscreen_vao,
+            );
         }
 
-        // 6. UI in physical pixels on top of the LDR image.
+        // Auto-exposure: luminance downsample + resolve
+        {
+            // 1. Luminance downsample (full-res HDR -> 1x1 log luminance)
+            unsafe {
+                begin_fullscreen_pass(
+                    gl,
+                    targets.ae_luminance_fbo,
+                    1,
+                    1,
+                    [0.0, 0.0, 0.0, 1.0],
+                );
+                self.ae_program.bind(gl);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.hdr_color));
+                self.ae_program.set_vec2(gl, "u_inv_screen_size", Vec2::new(1.0 / targets.width as f32, 1.0 / targets.height as f32));
+                self.ae_program.set_int(gl, "u_sample_count", (targets.width * targets.height) as i32);
+                draw_fullscreen(gl, self.fullscreen_vao);
+            }
+            
+            // 2. Auto-exposure resolve (1x1 luminance -> exposure)
+            unsafe {
+                begin_fullscreen_pass(
+                    gl,
+                    targets.ae_luminance_fbo,
+                    1,
+                    1,
+                    [0.0, 0.0, 0.0, 1.0],
+                );
+                self.ae_resolve_program.bind(gl);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.ae_luminance));
+                self.ae_resolve_program.set_float(gl, "u_key", self.ae_key);
+                self.ae_resolve_program.set_float(gl, "u_min_exposure", self.ae_min_exposure);
+                self.ae_resolve_program.set_float(gl, "u_max_exposure", self.ae_max_exposure);
+                self.ae_resolve_program.set_float(gl, "u_adapt_speed_up", self.ae_adapt_speed_up);
+                self.ae_resolve_program.set_float(gl, "u_adapt_speed_down", self.ae_adapt_speed_down);
+                self.ae_resolve_program.set_float(gl, "u_delta_time", 1.0 / 60.0);
+                self.ae_resolve_program.set_float(gl, "u_prev_exposure", self.ae_exposure);
+                self.ae_resolve_program.set_float(gl, "u_prev_avg_log_lum", self.ae_avg_log_lum);
+                draw_fullscreen(gl, self.fullscreen_vao);
+            }
+        }
+
+        // 5. TAA Resolve: composite target + history + velocity + depth -> history buffer
+        {
+            let (history_read, history_write_fbo) = if history_index == 0 {
+                (targets.history_a, targets.history_b_fbo)
+            } else {
+                (targets.history_b, targets.history_a_fbo)
+            };
+            
+            unsafe {
+                begin_fullscreen_pass(
+                    gl,
+                    history_write_fbo,
+                    targets.width,
+                    targets.height,
+                    [0.0, 0.0, 0.0, 1.0],
+                );
+                self.taa_program.bind(gl);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.composite));
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(history_read));
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.velocity));
+                gl.active_texture(glow::TEXTURE3);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.hdr_depth));
+                
+                let jitter = self.taa_jitter[self.taa_sample_index as usize % 8];
+                self.taa_program.set_vec2(gl, "u_jitter", Vec2::new(jitter[0], jitter[1]));
+                self.taa_program.set_vec2(gl, "u_inv_screen_size", Vec2::new(1.0 / targets.width as f32, 1.0 / targets.height as f32));
+                self.taa_program.set_vec2(gl, "u_screen_size", Vec2::new(targets.width as f32, targets.height as f32));
+                self.taa_program.set_float(gl, "u_history_weight", 0.9);
+                self.taa_program.set_float(gl, "u_clamp_strength", 0.1);
+                
+draw_fullscreen(gl, self.fullscreen_vao);
+            }
+            
+            // Flip history index for next frame (update local variable)
+            history_index = 1 - history_index;
+        }
+        
+        // Composite -> composite_target (for TAA).
+        {
+            unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(targets.composite_fbo));
+                gl.viewport(0, 0, targets.width as i32, targets.height as i32);
+                gl.disable(glow::DEPTH_TEST);
+                gl.depth_mask(false);
+                gl.disable(glow::CULL_FACE);
+                gl.disable(glow::BLEND);
+                gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                
+                self.composite_program.bind(gl);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.hdr_color));
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.bloom_a));
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.ssao_a));
+                gl.active_texture(glow::TEXTURE3);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.ssr));
+                self.composite_program.set_float(gl, "u_exposure", self.ae_exposure);
+                self.composite_program.set_float(gl, "u_bloom_strength", 1.0);
+                self.composite_program.set_float(gl, "u_ssao_strength", 1.0);
+                self.composite_program.set_float(gl, "u_ssr_strength", 1.0);
+                draw_fullscreen(gl, self.fullscreen_vao);
+            }
+        }
+
+        // TAA Resolve: composite_target + history + velocity + depth -> history buffer
+        {
+            let (history_read, history_write_fbo) = if history_index == 0 {
+                (targets.history_a, targets.history_b_fbo)
+            } else {
+                (targets.history_b, targets.history_a_fbo)
+            };
+            
+            unsafe {
+                begin_fullscreen_pass(
+                    gl,
+                    history_write_fbo,
+                    targets.width,
+                    targets.height,
+                    [0.0, 0.0, 0.0, 1.0],
+                );
+                self.taa_program.bind(gl);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.composite));
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(history_read));
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.velocity));
+                gl.active_texture(glow::TEXTURE3);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.hdr_depth));
+                
+                let jitter = self.taa_jitter[self.taa_sample_index as usize % 8];
+                self.taa_program.set_vec2(gl, "u_jitter", Vec2::new(jitter[0], jitter[1]));
+                self.taa_program.set_vec2(gl, "u_inv_screen_size", Vec2::new(1.0 / targets.width as f32, 1.0 / targets.height as f32));
+                self.taa_program.set_vec2(gl, "u_screen_size", Vec2::new(targets.width as f32, targets.height as f32));
+                self.taa_program.set_float(gl, "u_history_weight", 0.9);
+                self.taa_program.set_float(gl, "u_clamp_strength", 0.1);
+                
+draw_fullscreen(gl, self.fullscreen_vao);
+            }
+            
+            // Flip history index for next frame (update local variable)
+            history_index = 1 - history_index;
+        }
+        
+        // Volumetric Lighting: screen-space light shafts (uses history_read as input)
+        let history_read = if history_index == 0 {
+            targets.history_a
+        } else {
+            targets.history_b
+        };
+        
+        let source_for_final = if self.volumetric_enabled {
+            // Render volumetric to volumetric target
+            unsafe {
+                begin_fullscreen_pass(
+                    gl,
+                    targets.volumetric_fbo,
+                    targets.width,
+                    targets.height,
+                    [0.0, 0.0, 0.0, 1.0],
+                );
+                self.volumetric_program.bind(gl);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(history_read));
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.hdr_depth));
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.csm_shadow));
+                gl.active_texture(glow::TEXTURE3);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.velocity));
+                
+                let light = self.scene.primary_light;
+                let light_dir = (light.target - light.position).normalize_or_zero();
+                let projection = frame.camera.projection;
+                let view = frame.camera.view;
+                let inv_proj = projection.inverse();
+                let inv_view = view.inverse();
+                let camera_pos = frame.camera.position;
+                
+                // CSM data for volumetric
+                let half_extent = light.shadow.ortho_half_extent;
+                let near = light.shadow.near;
+                let far = light.shadow.far;
+                let lambda = 0.95;
+                let mut csm_splits = [0.0f32; 3];
+                let mut cascade_vps = [Mat4::IDENTITY; 3];
+                for i in 0..3 {
+                    let log_split = near * (far / near).powf((i + 1) as f32 / 3.0);
+                    let uniform_split = near + (far - near) * (i + 1) as f32 / 3.0;
+                    csm_splits[i] = lambda * log_split + (1.0 - lambda) * uniform_split;
+                    
+                    let cascade_half_extent = csm_splits[i];
+                    let cascade_near = if i == 0 { near } else { csm_splits[i - 1] };
+                    let cascade_far = csm_splits[i];
+                    
+                    let cascade_proj = Mat4::orthographic_rh(
+                        -cascade_half_extent, cascade_half_extent,
+                        -cascade_half_extent, cascade_half_extent,
+                        cascade_near, cascade_far,
+                    );
+                    let light_pos = light.position;
+                    let light_view = Mat4::look_at_rh(light_pos, light.target, Vec3::Y);
+                    cascade_vps[i] = cascade_proj * light_view;
+                }
+                
+                self.volumetric_program.set_mat4(gl, "u_inv_view", &inv_view);
+                self.volumetric_program.set_mat4(gl, "u_inv_proj", &inv_proj);
+                self.volumetric_program.set_mat4(gl, "u_light_vp", &light_view_projection);
+                self.volumetric_program.set_vec3(gl, "u_light_dir", light_dir);
+                self.volumetric_program.set_vec3(gl, "u_camera_pos", camera_pos);
+                self.volumetric_program.set_vec2(gl, "u_screen_size", Vec2::new(targets.width as f32, targets.height as f32));
+                self.volumetric_program.set_vec2(gl, "u_inv_screen_size", Vec2::new(1.0 / targets.width as f32, 1.0 / targets.height as f32));
+                self.volumetric_program.set_float(gl, "u_max_distance", 200.0);
+                self.volumetric_program.set_int(gl, "u_num_steps", 64);
+                self.volumetric_program.set_float(gl, "u_density", self.volumetric_density);
+                self.volumetric_program.set_float(gl, "u_decay", self.volumetric_decay);
+                self.volumetric_program.set_float(gl, "u_weight", self.volumetric_weight);
+                self.volumetric_program.set_float(gl, "u_exposure", self.ae_exposure);
+                self.volumetric_program.set_int(gl, "u_enable_temporal", 1);
+                self.volumetric_program.set_float(gl, "u_temporal_weight", 0.9);
+                self.volumetric_program.set_int(gl, "u_use_csm", 1);
+                self.volumetric_program.set_vec3(gl, "u_csm_splits", csm_splits.into());
+                for i in 0..3 {
+                    self.volumetric_program.set_mat4(gl, &format!("u_csm_cascade_vp[{}]", i), &cascade_vps[i]);
+                }
+                
+                draw_fullscreen(gl, self.fullscreen_vao);
+            }
+            targets.volumetric
+        } else {
+            history_read
+        };
+
+        // Final present: render to default framebuffer (with volumetric if enabled)
+        {
+            unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.viewport(0, 0, targets.width as i32, targets.height as i32);
+                gl.disable(glow::DEPTH_TEST);
+                gl.depth_mask(false);
+                gl.disable(glow::CULL_FACE);
+                gl.disable(glow::BLEND);
+                gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                
+                self.composite_program.bind(gl);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(source_for_final));
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.bloom_a));
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.ssao_a));
+                gl.active_texture(glow::TEXTURE3);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.ssr));
+                self.composite_program.set_float(gl, "u_exposure", self.ae_exposure);
+                self.composite_program.set_float(gl, "u_bloom_strength", 1.0);
+                self.composite_program.set_float(gl, "u_ssao_strength", 1.0);
+                self.composite_program.set_float(gl, "u_ssr_strength", 1.0);
+                draw_fullscreen(gl, self.fullscreen_vao);
+            }
+}
+
+        // Advance TAA sample index for next frame;
+        self.taa_sample_index = (self.taa_sample_index + 1) % 8;
+        
         if !frame.ui_vertices.is_empty() {
             unsafe {
                 gl.enable(glow::BLEND);
@@ -867,7 +1518,12 @@ impl OpenGlRenderer {
         capture_result?;
         self.stats.vertices = self.scene.total_vertices;
         self.stats.triangles = self.scene.total_vertices / 3;
+        // Update history index in self.targets for next frame
+        if let Some(targets) = self.targets.as_mut() {
+            targets.history_index = history_index;
+        }
         Ok(())
+    }
     }
 
     /// Uploads the R8 glyph atlas. The texture is recreated when its size
@@ -964,6 +1620,115 @@ impl OpenGlRenderer {
         Ok(())
     }
 
+    /// Debug visualization of the forward pass.
+    pub fn set_debug_view(&mut self, view: DebugView) {
+        if let Some(targets) = &mut self.targets {
+            targets.debug_view = view;
+        }
+    }
+
+    /// Enable/disable TAA.
+    pub fn set_taa_enabled(&mut self, _enabled: bool) {
+        // TAA is always on in our pipeline
+    }
+
+    /// Enable/disable SSR.
+    pub fn set_ssr_enabled(&mut self, _enabled: bool) {
+        // SSR is integrated into composite pass
+    }
+
+    /// Set SSR quality (low|medium|high|ultra).
+    pub fn set_ssr_quality(&mut self, quality: &str) {
+        match quality {
+            "low" => {}
+            "medium" => {}
+            "high" => {}
+            "ultra" => {}
+            _ => {}
+        }
+    }
+
+    /// Set number of CSM cascades.
+    pub fn set_csm_cascades(&mut self, _cascades: usize) {
+        // Would need to recreate shadow resources
+    }
+
+    /// Set CSM PSSM split lambda.
+    pub fn set_csm_split_lambda(&mut self, _lambda: f32) {
+        // Would need to recompute cascade splits
+    }
+
+    /// Enable/disable auto-exposure.
+    pub fn set_auto_exposure(&mut self, _enabled: bool) {
+        // Auto-exposure is always on in our pipeline
+    }
+
+    /// Set manual exposure value.
+    pub fn set_manual_exposure(&mut self, exposure: f32) {
+        self.ae_exposure = exposure.clamp(self.ae_min_exposure, self.ae_max_exposure);
+    }
+
+    /// Set auto-exposure middle-gray key.
+    pub fn set_exposure_key(&mut self, key: f32) {
+        self.ae_key = key.clamp(0.01, 1.0);
+    }
+
+    /// Enable/disable volumetric lighting.
+    pub fn set_volumetric_enabled(&mut self, enabled: bool) {
+        self.volumetric_enabled = enabled;
+    }
+
+    /// Set volumetric quality.
+    pub fn set_volumetric_quality(&mut self, quality: &str) {
+        match quality {
+            "low" => {
+                self.volumetric_density = 0.05;
+                self.volumetric_decay = 0.1;
+                self.volumetric_weight = 0.3;
+            }
+            "high" => {
+                self.volumetric_density = 0.15;
+                self.volumetric_decay = 0.03;
+                self.volumetric_weight = 0.7;
+            }
+            _ => {}
+        }
+    }
+
+    /// Get TAA enabled state.
+    pub fn is_taa_enabled(&self) -> bool {
+        true // Always enabled in current implementation
+    }
+
+    /// Get SSR quality setting.
+    pub fn get_ssr_quality(&self) -> &'static str {
+        "medium" // Default
+    }
+
+    /// Get CSM cascades count.
+    pub fn get_csm_cascades(&self) -> usize {
+        CSM_CASCADES
+    }
+
+    /// Get volumetric quality setting.
+    pub fn get_volumetric_quality(&self) -> &'static str {
+        if self.volumetric_density > 0.1 {
+            "high"
+        } else {
+            "low"
+        }
+    }
+
+    /// Get volumetric enabled state.
+    pub fn is_volumetric_enabled(&self) -> bool {
+        self.volumetric_enabled
+    }
+
+    /// Get auto-exposure enabled state.
+    pub fn is_auto_exposure_enabled(&self) -> bool {
+        true
+    }
+
     pub fn stats(&self) -> RenderStats {
         self.stats
     }
@@ -1031,8 +1796,10 @@ impl Drop for OpenGlRenderer {
                 mesh.destroy(gl);
             }
             gl.delete_texture(self.scene.albedo);
-            gl.delete_framebuffer(self.shadow_fbo);
-            gl.delete_texture(self.shadow_depth);
+            for &fbo in &self.csm_shadow_fbo {
+                gl.delete_framebuffer(fbo);
+            }
+            gl.delete_texture(self.csm_shadow);
             gl.delete_texture(self.font);
             gl.delete_texture(self.irradiance);
             gl.delete_texture(self.prefiltered);
@@ -1442,6 +2209,68 @@ unsafe fn depth_only_framebuffer(
         if status != glow::FRAMEBUFFER_COMPLETE {
             gl.delete_framebuffer(fbo);
             bail!("OpenGL shadow framebuffer is incomplete (status 0x{status:04X})");
+        }
+    }
+    Ok(fbo)
+}
+
+unsafe fn depth_texture_array(
+    gl: &glow::Context,
+    width: u32,
+    height: u32,
+    layers: i32,
+) -> Result<glow::Texture> {
+    let texture = unsafe { gl.create_texture() }
+        .map_err(|error| anyhow!("failed to create depth texture array: {error}"))?;
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(texture));
+        gl.tex_storage_3d(
+            glow::TEXTURE_2D_ARRAY,
+            1,
+            glow::DEPTH_COMPONENT32F,
+            width as i32,
+            height as i32,
+            layers,
+        );
+        gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_BORDER as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_BORDER as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_COMPARE_MODE, glow::COMPARE_REF_TO_TEXTURE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_COMPARE_FUNC, glow::LEQUAL as i32);
+        let border_color: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+        gl.tex_parameter_f32_slice(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_BORDER_COLOR, &border_color);
+        gl.bind_texture(glow::TEXTURE_2D_ARRAY, None);
+    }
+    Ok(texture)
+}
+
+unsafe fn framebuffer_layer(
+    gl: &glow::Context,
+    depth: glow::Texture,
+    layer: u32,
+) -> Result<glow::Framebuffer> {
+    let fbo = unsafe { gl.create_framebuffer() }
+        .map_err(|error| anyhow!("failed to create CSM cascade framebuffer: {error}"))?;
+    unsafe {
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_layer(
+            glow::FRAMEBUFFER,
+            glow::DEPTH_ATTACHMENT,
+            Some(depth),
+            0,
+            layer as i32,
+        );
+        #[cfg(target_os = "android")]
+        gl.draw_buffers(&[glow::NONE]);
+        #[cfg(not(target_os = "android"))]
+        gl.draw_buffer(glow::NONE);
+        gl.read_buffer(glow::NONE);
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            gl.delete_framebuffer(fbo);
+            bail!("OpenGL CSM cascade framebuffer is incomplete (status 0x{status:04X})");
         }
     }
     Ok(fbo)

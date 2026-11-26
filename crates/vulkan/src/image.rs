@@ -148,6 +148,29 @@ impl GpuImage {
         )
     }
 
+    /// Creates a depth target texture array for CSM (cascaded shadow maps).
+    pub fn depth_target_array(
+        context: &VulkanContext,
+        width: u32,
+        height: u32,
+        layers: u32,
+    ) -> Result<Self> {
+        Self::allocate(
+            context,
+            vk::Extent2D { width, height },
+            layers,
+            1,
+            vk::Format::D32_SFLOAT,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageViewType::TYPE_2D_ARRAY,
+            vk::ImageAspectFlags::DEPTH,
+            vk::Filter::LINEAR,
+            vk::SamplerAddressMode::CLAMP_TO_BORDER,
+            vk::BorderColor::FLOAT_OPAQUE_WHITE,
+            vk::ImageCreateFlags::empty(),
+        )
+    }
+
     pub fn cubemap_rgba32f(
         context: &VulkanContext,
         uploader: &ImmediateCommands,

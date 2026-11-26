@@ -55,9 +55,9 @@ pub fn world(
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
         .vertex_attribute_descriptions(&attributes);
-    let push = push_range(
+let push = push_range(
         vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-        208,
+        208,  // 13 vec4 = 52 floats = 208 bytes
     );
     let layout = pipeline_layout(device, &[descriptor_layout], &[push])?;
     let pipeline = create(
@@ -69,7 +69,7 @@ pub fn world(
         &vertex_input,
         true,
         vk::CullModeFlags::NONE,
-        208,
+        2, // HDR pass has 2 color attachments (color + velocity)
     )?;
     Ok(Pipeline::new(device, pipeline, layout))
 }
@@ -106,7 +106,7 @@ pub fn shadow(
         &vertex_input,
         true,
         vk::CullModeFlags::NONE,
-        64,
+        0, // Shadow pass has no color attachments
     )?;
     Ok(Pipeline::new(device, pipeline, layout))
 }
@@ -119,7 +119,11 @@ pub fn post_process(
     fragment: vk::ShaderModule,
 ) -> Result<Pipeline> {
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-    let layout = pipeline_layout(device, &[descriptor_layout], &[])?;
+    let push = push_range(
+        vk::ShaderStageFlags::FRAGMENT,
+        16,  // 4 floats = 16 bytes (exposure, bloom_strength, ssao_strength, ssr_strength)
+    );
+    let layout = pipeline_layout(device, &[descriptor_layout], &[push])?;
     let pipeline = create(
         device,
         render_pass,
@@ -129,7 +133,7 @@ pub fn post_process(
         &vertex_input,
         false,
         vk::CullModeFlags::NONE,
-        0,
+        1, // Swapchain pass has 1 color attachment
     )?;
     Ok(Pipeline::new(device, pipeline, layout))
 }
@@ -204,6 +208,7 @@ pub fn offscreen(
     vertex: vk::ShaderModule,
     fragment: vk::ShaderModule,
     push_constant_size: u32,
+    color_attachment_count: u32,
 ) -> Result<Pipeline> {
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
     let push_ranges: Vec<vk::PushConstantRange> = if push_constant_size > 0 {
@@ -224,7 +229,7 @@ pub fn offscreen(
         &vertex_input,
         false,
         vk::CullModeFlags::NONE,
-        push_constant_size,
+        color_attachment_count,
     )?;
     Ok(Pipeline::new(device, pipeline, layout))
 }
@@ -313,7 +318,7 @@ fn create(
     vertex_input: &vk::PipelineVertexInputStateCreateInfo<'_>,
     depth_test: bool,
     cull_mode: vk::CullModeFlags,
-    _push_constant_size: u32,
+    color_attachment_count: u32,
 ) -> Result<vk::Pipeline> {
     let stages = stages(vertex, fragment);
     let assembly = assembly();
@@ -323,7 +328,9 @@ fn create(
     let blend_attachment = vk::PipelineColorBlendAttachmentState::default()
         .color_write_mask(vk::ColorComponentFlags::RGBA)
         .blend_enable(false);
-    let blend_attachments = [blend_attachment];
+    let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = (0..color_attachment_count)
+        .map(|_| blend_attachment)
+        .collect();
     let blending = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(depth_test)

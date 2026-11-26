@@ -6,6 +6,7 @@
 //! variant to [`BackendKind`]; no game code has to change.
 
 use anyhow::Result;
+use downcast_rs::Downcast;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 mod frame;
@@ -100,7 +101,7 @@ impl WindowSurface {
 /// The renderer owns its swapchain and all GPU resources. The engine runtime
 /// owns the window and forwards resize events. Rendering is intentionally
 /// explicit: the runtime calls [`Renderer::render`] once per frame.
-pub trait Renderer {
+pub trait Renderer: Downcast {
     /// Which backend this renderer implements.
     fn backend(&self) -> BackendKind;
 
@@ -136,3 +137,5 @@ pub trait Renderer {
         VsyncMode::On
     }
 }
+
+downcast_rs::impl_downcast!(Renderer);

@@ -1323,6 +1323,7 @@ dependencies = [
  "anyhow",
  "assets",
  "bytemuck",
+ "downcast-rs",
  "glam",
  "glow",
  "glutin",
@@ -1546,6 +1547,7 @@ name = "render"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "downcast-rs",
  "glam",
  "raw-window-handle",
  "ui",
@@ -1566,6 +1568,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "assets",
+ "downcast-rs",
  "opengl",
  "platform",
  "render",
@@ -2085,6 +2088,7 @@ dependencies = [
  "ash-window",
  "assets",
  "bytemuck",
+ "downcast-rs",
  "glam",
  "png",
  "render",

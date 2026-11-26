@@ -84,19 +84,47 @@ float optical_depth(vec3 origin, vec3 dir, float s, float height_scale) {
 
 vec3 compute_sun_color(vec3 sun_dir, vec3 view_dir, float sun_angular_diameter) {
     float cos_sun_view = dot(sun_dir, view_dir);
-    
-    // Sun disk with soft edge
     float sun_angular_radius = sun_angular_diameter * 0.5;
-    float sun_edge = smoothstep(cos(sun_angular_radius), cos(sun_angular_radius + 0.001), cos_sun_view);
     
-    // Atmospheric extinction - sun dims near horizon
-    float extinction = pow(max(sun_dir.y, 0.0), 0.5);
+    // Angular distance from sun center (0 = center, 1 = edge)
+    float angular_dist = acos(max(cos_sun_view, 0.0)) / sun_angular_radius;
     
-    vec3 sun_color = u_light_color.rgb * sun_edge * extinction * 50000.0;
+    // Sun disk with soft edge and limb darkening
+    // Limb darkening: sun is darker at edges (cosine falloff)
+    float limb_darkening = 1.0 - 0.6 * (1.0 - cos(angular_dist * 3.14159 * 0.5));
+    float sun_edge = smoothstep(cos(sun_angular_radius), cos(sun_angular_radius + 0.0005), cos_sun_view);
+    float sun_mask = sun_edge * limb_darkening;
     
-    // Add corona/glow
-    float glow = pow(max(cos_sun_view, 0.0), 100.0) * 1000.0;
-    sun_color += u_light_color.rgb * glow;
+    // Atmospheric extinction - sun dims and reddens near horizon
+    float sun_elevation = max(sun_dir.y, -1.0);
+    float extinction_factor = 1.0;
+    vec3 extinction_color = vec3(1.0);
+    
+    if (sun_elevation < 0.3) {
+        // Near horizon: strong extinction, red shift
+        float horizon_factor = 1.0 - smoothstep(-0.1, 0.3, sun_elevation);
+        extinction_factor = mix(1.0, 0.02, horizon_factor);
+        extinction_color = mix(vec3(1.0), vec3(1.0, 0.3, 0.1), horizon_factor * 0.8);
+    } else if (sun_elevation < 0.6) {
+        // Mid elevation: moderate extinction, slight warm tint
+        float mid_factor = 1.0 - smoothstep(0.3, 0.6, sun_elevation);
+        extinction_factor = mix(1.0, 0.5, mid_factor);
+        extinction_color = mix(vec3(1.0), vec3(1.0, 0.8, 0.6), mid_factor * 0.4);
+    }
+    
+    // Base sun color (white with slight yellow tint)
+    vec3 sun_base_color = u_light_color.rgb * extinction_color;
+    
+    // Corona/aureole - multiple scattering in atmosphere around sun
+    float corona = 0.0;
+    if (angular_dist < 3.0) {
+        float inner_corona = pow(max(cos_sun_view, 0.0), 50.0) * 200.0;
+        float outer_corona = pow(max(cos_sun_view, 0.0), 10.0) * 20.0;
+        corona = (inner_corona + outer_corona) * extinction_factor;
+    }
+    
+    vec3 sun_color = sun_base_color * sun_mask * extinction_factor * 40000.0;
+    sun_color += sun_base_color * corona;
     
     return sun_color;
 }

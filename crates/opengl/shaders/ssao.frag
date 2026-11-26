@@ -1,4 +1,6 @@
-#version 330 core
+#version 300 es
+
+precision highp float;
 
 uniform sampler2D depth_input;
 uniform mat4 u_proj;

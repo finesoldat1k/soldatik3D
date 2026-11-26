@@ -1,7 +1,7 @@
-//! Console command registry with tab completion and game extensibility.
 
 use std::collections::HashMap;
 
+use downcast_rs::Downcast;
 use render::{Renderer, VsyncMode};
 use scene::World;
 
@@ -189,11 +189,28 @@ pub fn create_default_registry() -> CommandRegistry {
         "screenshot",
         "Save current frame to PNG",
         |ctx| {
-            if let Some(renderer) = &mut ctx.renderer {
-                match renderer.screenshot() {
-                    Ok(()) => ctx.console.print("screenshot requested"),
-                    Err(e) => ctx.console.error(format!("screenshot failed: {e}")),
+            let mut done = false;
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                #[cfg(feature = "vulkan")]
+                if let Some(r) = boxed.as_any_mut().downcast_mut::<crate::VulkanRenderer>() {
+                    match r.screenshot() {
+                        Ok(()) => ctx.console.print("screenshot requested"),
+                        Err(e) => ctx.console.error(format!("screenshot failed: {e}")),
+                    }
+                    done = true;
                 }
+                #[cfg(feature = "opengl")]
+                if let Some(r) = boxed.as_any_mut().downcast_mut::<crate::OpenGlRenderer>() {
+                    // OpenGL backend doesn't implement screenshot yet
+                    ctx.console.error("screenshot not supported on OpenGL backend");
+                    done = true;
+                }
+                if !done {
+                    ctx.console.error("screenshot: unsupported backend");
+                }
+            } else {
+                ctx.console.error("no renderer available");
             }
             CommandResult::Ok(None)
         },
@@ -425,27 +442,62 @@ pub fn create_default_registry() -> CommandRegistry {
     ));
 
     // VSync commands
-    registry.register(Command::new("vsync.toggle", "Toggle VSync on/off", |ctx| {
-        if let Some(renderer) = &mut ctx.renderer {
-            let new_vsync = match renderer.vsync() {
-                VsyncMode::On => VsyncMode::Off,
-                _ => VsyncMode::On,
-            };
-            let _ = renderer.set_vsync(new_vsync);
-            ctx.console.print(format!("vsync: {:?}", new_vsync));
-        } else {
-            ctx.console.error("no renderer available");
-        }
-        CommandResult::Ok(None)
-    }));
+    registry.register(Command::new(
+        "vsync.toggle",
+        "Toggle VSync on/off",
+        |ctx| {
+            let mut done = false;
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                #[cfg(feature = "vulkan")]
+                if let Some(r) = boxed.as_any_mut().downcast_mut::<crate::VulkanRenderer>() {
+                    let new_vsync = match r.vsync() {
+                        VsyncMode::On => VsyncMode::Off,
+                        _ => VsyncMode::On,
+                    };
+                    let _ = r.set_vsync(new_vsync);
+                    ctx.console.print(format!("vsync: {:?}", new_vsync));
+                    done = true;
+                }
+                #[cfg(feature = "opengl")]
+                if let Some(r) = boxed.as_any_mut().downcast_mut::<crate::OpenGlRenderer>() {
+                    let new_vsync = match r.vsync() {
+                        VsyncMode::On => VsyncMode::Off,
+                        _ => VsyncMode::On,
+                    };
+                    let _ = r.set_vsync(new_vsync);
+                    ctx.console.print(format!("vsync: {:?}", new_vsync));
+                    done = true;
+                }
+                if !done {
+                    ctx.console.error("vsync: unsupported backend");
+                }
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
 
     registry.register(Command::new(
         "vsync.on",
         "Enable VSync (wait for vblank)",
         |ctx| {
-            if let Some(renderer) = &mut ctx.renderer {
-                let _ = renderer.set_vsync(VsyncMode::On);
-                ctx.console.print("vsync: On");
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                #[cfg(feature = "vulkan")]
+                if let Some(r) = boxed.as_any_mut().downcast_mut::<crate::VulkanRenderer>() {
+                    let _ = r.set_vsync(VsyncMode::On);
+                    ctx.console.print("vsync: On");
+                    return CommandResult::Ok(None);
+                }
+                #[cfg(feature = "opengl")]
+                if let Some(r) = boxed.as_any_mut().downcast_mut::<crate::OpenGlRenderer>() {
+                    let _ = r.set_vsync(VsyncMode::On);
+                    ctx.console.print("vsync: On");
+                    return CommandResult::Ok(None);
+                }
+                ctx.console.error("vsync: unsupported backend");
             } else {
                 ctx.console.error("no renderer available");
             }
@@ -457,9 +509,21 @@ pub fn create_default_registry() -> CommandRegistry {
         "vsync.off",
         "Disable VSync (immediate present, may tear)",
         |ctx| {
-            if let Some(renderer) = &mut ctx.renderer {
-                let _ = renderer.set_vsync(VsyncMode::Off);
-                ctx.console.print("vsync: Off");
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                #[cfg(feature = "vulkan")]
+                if let Some(r) = boxed.as_any_mut().downcast_mut::<crate::VulkanRenderer>() {
+                    let _ = r.set_vsync(VsyncMode::Off);
+                    ctx.console.print("vsync: Off");
+                    return CommandResult::Ok(None);
+                }
+                #[cfg(feature = "opengl")]
+                if let Some(r) = boxed.as_any_mut().downcast_mut::<crate::OpenGlRenderer>() {
+                    let _ = r.set_vsync(VsyncMode::Off);
+                    ctx.console.print("vsync: Off");
+                    return CommandResult::Ok(None);
+                }
+                ctx.console.error("vsync: unsupported backend");
             } else {
                 ctx.console.error("no renderer available");
             }
@@ -471,9 +535,21 @@ pub fn create_default_registry() -> CommandRegistry {
         "vsync.mailbox",
         "Enable Mailbox (triple buffering, no tear, lowest latency)",
         |ctx| {
-            if let Some(renderer) = &mut ctx.renderer {
-                let _ = renderer.set_vsync(VsyncMode::Mailbox);
-                ctx.console.print("vsync: Mailbox");
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                #[cfg(feature = "vulkan")]
+                if let Some(r) = boxed.as_any_mut().downcast_mut::<crate::VulkanRenderer>() {
+                    let _ = r.set_vsync(VsyncMode::Mailbox);
+                    ctx.console.print("vsync: Mailbox");
+                    return CommandResult::Ok(None);
+                }
+                #[cfg(feature = "opengl")]
+                if let Some(r) = boxed.as_any_mut().downcast_mut::<crate::OpenGlRenderer>() {
+                    let _ = r.set_vsync(VsyncMode::Mailbox);
+                    ctx.console.print("vsync: Mailbox");
+                    return CommandResult::Ok(None);
+                }
+                ctx.console.error("vsync: unsupported backend");
             } else {
                 ctx.console.error("no renderer available");
             }
@@ -485,9 +561,21 @@ pub fn create_default_registry() -> CommandRegistry {
         "vsync.adaptive",
         "Enable Adaptive VSync (wait if late, otherwise immediate)",
         |ctx| {
-            if let Some(renderer) = &mut ctx.renderer {
-                let _ = renderer.set_vsync(VsyncMode::Adaptive);
-                ctx.console.print("vsync: Adaptive");
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                #[cfg(feature = "vulkan")]
+                if let Some(r) = boxed.as_any_mut().downcast_mut::<crate::VulkanRenderer>() {
+                    let _ = r.set_vsync(VsyncMode::Adaptive);
+                    ctx.console.print("vsync: Adaptive");
+                    return CommandResult::Ok(None);
+                }
+                #[cfg(feature = "opengl")]
+                if let Some(r) = boxed.as_any_mut().downcast_mut::<crate::OpenGlRenderer>() {
+                    let _ = r.set_vsync(VsyncMode::Adaptive);
+                    ctx.console.print("vsync: Adaptive");
+                    return CommandResult::Ok(None);
+                }
+                ctx.console.error("vsync: unsupported backend");
             } else {
                 ctx.console.error("no renderer available");
             }
@@ -499,8 +587,463 @@ pub fn create_default_registry() -> CommandRegistry {
         "vsync.current",
         "Show current VSync mode",
         |ctx| {
-            if let Some(renderer) = &ctx.renderer {
-                ctx.console.print(format!("vsync: {:?}", renderer.vsync()));
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                #[cfg(feature = "vulkan")]
+                if let Some(r) = boxed.as_any_mut().downcast_mut::<crate::VulkanRenderer>() {
+                    ctx.console.print(format!("vsync: {:?}", r.vsync()));
+                    return CommandResult::Ok(None);
+                }
+                #[cfg(feature = "opengl")]
+                if let Some(r) = boxed.as_any_mut().downcast_mut::<crate::OpenGlRenderer>() {
+                    ctx.console.print(format!("vsync: {:?}", r.vsync()));
+                    return CommandResult::Ok(None);
+                }
+                ctx.console.error("vsync: unsupported backend");
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    // TAA commands
+    registry.register(Command::new(
+        "taa.on",
+        "Enable Temporal Anti-Aliasing",
+        |ctx| {
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                #[cfg(feature = "vulkan")]
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_taa_enabled(true);
+                    ctx.console.print("taa: enabled");
+                    return CommandResult::Ok(None);
+                }
+                #[cfg(feature = "opengl")]
+                if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_taa_enabled(true);
+                    ctx.console.print("taa: enabled");
+                    return CommandResult::Ok(None);
+                }
+                ctx.console.error("taa: unsupported backend");
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    registry.register(Command::new(
+        "taa.off",
+        "Disable Temporal Anti-Aliasing",
+        |ctx| {
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                #[cfg(feature = "vulkan")]
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_taa_enabled(false);
+                    ctx.console.print("taa: disabled");
+                    return CommandResult::Ok(None);
+                }
+                #[cfg(feature = "opengl")]
+                if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_taa_enabled(false);
+                    ctx.console.print("taa: disabled");
+                    return CommandResult::Ok(None);
+                }
+                ctx.console.error("taa: unsupported backend");
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    // SSR commands
+    registry.register(Command::new(
+        "ssr.on",
+        "Enable Screen-Space Reflections",
+        |ctx| {
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_ssr_enabled(true);
+                    ctx.console.print("ssr: enabled");
+                } else if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_ssr_enabled(true);
+                    ctx.console.print("ssr: enabled");
+                } else {
+                    ctx.console.error("ssr: unsupported backend");
+                }
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    registry.register(Command::new(
+        "ssr.off",
+        "Disable Screen-Space Reflections",
+        |ctx| {
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_ssr_enabled(false);
+                    ctx.console.print("ssr: disabled");
+                } else if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_ssr_enabled(false);
+                    ctx.console.print("ssr: disabled");
+                } else {
+                    ctx.console.error("ssr: unsupported backend");
+                }
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    registry.register(Command::new(
+        "ssr.quality",
+        "Set SSR quality (low|medium|high|ultra)",
+        |ctx| {
+            let Some(quality) = ctx.args.first() else {
+                return CommandResult::Err("usage: ssr.quality <low|medium|high|ultra>".into());
+            };
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_ssr_quality(*quality);
+                    ctx.console.print(format!("ssr quality: {quality}"));
+                } else if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_ssr_quality(*quality);
+                    ctx.console.print(format!("ssr quality: {quality}"));
+                } else {
+                    ctx.console.error("ssr: unsupported backend");
+                }
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    // CSM commands
+    registry.register(Command::new(
+        "csm.cascades",
+        "Set number of CSM cascades (2|3|4)",
+        |ctx| {
+            let Some(val) = ctx.args.first() else {
+                return CommandResult::Err("usage: csm.cascades <2|3|4>".into());
+            };
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_csm_cascades(val.parse().unwrap_or(3));
+                    ctx.console.print(format!("csm cascades: {val}"));
+                } else if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_csm_cascades(val.parse().unwrap_or(3));
+                    ctx.console.print(format!("csm cascades: {val}"));
+                } else {
+                    ctx.console.error("csm: unsupported backend");
+                }
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    registry.register(Command::new(
+        "csm.split_lambda",
+        "Set CSM PSSM split lambda (0.5-0.99)",
+        |ctx| {
+            let Some(val) = ctx.args.first() else {
+                return CommandResult::Err("usage: csm.split_lambda <0.5-0.99>".into());
+            };
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_csm_split_lambda(val.parse().unwrap_or(0.95));
+                    ctx.console.print(format!("csm split lambda: {val}"));
+                } else if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_csm_split_lambda(val.parse().unwrap_or(0.95));
+                    ctx.console.print(format!("csm split lambda: {val}"));
+                } else {
+                    ctx.console.error("csm: unsupported backend");
+                }
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    // Auto-exposure commands
+    registry.register(Command::new(
+        "exposure.auto",
+        "Enable auto-exposure",
+        |ctx| {
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_auto_exposure(true);
+                    ctx.console.print("auto-exposure: enabled");
+                } else if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_auto_exposure(true);
+                    ctx.console.print("auto-exposure: enabled");
+                } else {
+                    ctx.console.error("auto-exposure: unsupported backend");
+                }
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    registry.register(Command::new(
+        "exposure.manual",
+        "Set manual exposure value",
+        |ctx| {
+            let Some(val) = ctx.args.first() else {
+                return CommandResult::Err("usage: exposure.manual <value>".into());
+            };
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_manual_exposure(val.parse().unwrap_or(1.0));
+                    ctx.console.print(format!("exposure: {val} (manual)"));
+                } else if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_manual_exposure(val.parse().unwrap_or(1.0));
+                    ctx.console.print(format!("exposure: {val} (manual)"));
+                } else {
+                    ctx.console.error("auto-exposure: unsupported backend");
+                }
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    registry.register(Command::new(
+        "exposure.key",
+        "Set auto-exposure middle-gray key (0.01-1.0)",
+        |ctx| {
+            let Some(val) = ctx.args.first() else {
+                return CommandResult::Err("usage: exposure.key <0.01-1.0>".into());
+            };
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_exposure_key(val.parse().unwrap_or(0.18));
+                    ctx.console.print(format!("exposure key: {val}"));
+                } else if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_exposure_key(val.parse().unwrap_or(0.18));
+                    ctx.console.print(format!("exposure key: {val}"));
+                } else {
+                    ctx.console.error("auto-exposure: unsupported backend");
+                }
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    // Volumetric lighting commands
+    registry.register(Command::new(
+        "volumetric.on",
+        "Enable volumetric lighting (screen-space light shafts)",
+        |ctx| {
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_volumetric_enabled(true);
+                    ctx.console.print("volumetric: enabled");
+                } else if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_volumetric_enabled(true);
+                    ctx.console.print("volumetric: enabled");
+                } else {
+                    ctx.console.error("volumetric: unsupported backend");
+                }
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    registry.register(Command::new(
+        "volumetric.off",
+        "Disable volumetric lighting",
+        |ctx| {
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_volumetric_enabled(false);
+                    ctx.console.print("volumetric: disabled");
+                } else if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_volumetric_enabled(false);
+                    ctx.console.print("volumetric: disabled");
+                } else {
+                    ctx.console.error("volumetric: unsupported backend");
+                }
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    registry.register(Command::new(
+        "volumetric.quality",
+        "Set volumetric quality (low|high)",
+        |ctx| {
+            let Some(quality) = ctx.args.first() else {
+                return CommandResult::Err("usage: volumetric.quality <low|high>".into());
+            };
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_volumetric_quality(*quality);
+                    ctx.console.print(format!("volumetric quality: {quality}"));
+                } else if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_volumetric_quality(*quality);
+                    ctx.console.print(format!("volumetric quality: {quality}"));
+                } else {
+                    ctx.console.error("volumetric: unsupported backend");
+                }
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    // Quality Preset commands
+    registry.register(Command::new(
+        "quality.preset",
+        "Set quality preset (low|medium|high|ultra) - applies to TAA, SSR, CSM, Volumetric, Exposure",
+        |ctx| {
+            let Some(preset) = ctx.args.first() else {
+                return CommandResult::Err("usage: quality.preset <low|medium|high|ultra>".into());
+            };
+            let (taa_enabled, ssr_quality, csm_cascades, volumetric_quality, ae_enabled) = match *preset {
+                "low" => (false, "low", 2, "low", true),
+                "medium" => (true, "medium", 3, "low", true),
+                "high" => (true, "high", 3, "high", true),
+                "ultra" => (true, "ultra", 4, "high", true),
+                _ => return CommandResult::Err("unknown preset: use low|medium|high|ultra".into()),
+            };
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_taa_enabled(taa_enabled);
+                    r.set_ssr_quality(ssr_quality);
+                    r.set_csm_cascades(csm_cascades);
+                    r.set_volumetric_quality(volumetric_quality);
+                    r.set_auto_exposure(ae_enabled);
+                    ctx.console.print(format!("quality preset: {preset} (taa={taa_enabled}, ssr={ssr_quality}, csm={csm_cascades}, vol={volumetric_quality}, ae={ae_enabled})"));
+                } else if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_taa_enabled(taa_enabled);
+                    r.set_ssr_quality(ssr_quality);
+                    r.set_csm_cascades(csm_cascades);
+                    r.set_volumetric_quality(volumetric_quality);
+                    r.set_auto_exposure(ae_enabled);
+                    ctx.console.print(format!("quality preset: {preset} (taa={taa_enabled}, ssr={ssr_quality}, csm={csm_cascades}, vol={volumetric_quality}, ae={ae_enabled})"));
+                } else {
+                    ctx.console.error("quality preset: unsupported backend");
+                }
+            } else {
+                ctx.console.error("no renderer available");
+            }
+            CommandResult::Ok(None)
+        },
+    ));
+
+    registry.register(Command::new(
+        "quality.current",
+        "Show current quality settings",
+        |ctx| {
+            let mut output = String::new();
+            let mut found = false;
+            if let Some(renderer) = ctx.renderer.as_ref() {
+                let boxed: &Box<dyn Renderer> = *renderer;
+                #[cfg(feature = "vulkan")]
+                if let Some(r) = boxed.as_any().downcast_ref::<crate::VulkanRenderer>() {
+                    output.push_str("Current quality settings (Vulkan):\n");
+                    output.push_str(&format!("  TAA: {}\n", if r.is_taa_enabled() { "on" } else { "off" }));
+                    output.push_str(&format!("  SSR quality: {:?}\n", r.get_ssr_quality()));
+                    output.push_str(&format!("  CSM cascades: {}\n", r.get_csm_cascades()));
+                    output.push_str(&format!("  Volumetric: {} ({:?})\n", if r.is_volumetric_enabled() { "on" } else { "off" }, r.get_volumetric_quality()));
+                    output.push_str(&format!("  Auto-exposure: {}\n", if r.is_auto_exposure_enabled() { "on" } else { "off" }));
+                    found = true;
+                }
+                #[cfg(feature = "opengl")]
+                if let Some(r) = boxed.as_any().downcast_ref::<crate::OpenGlRenderer>() {
+                    output.push_str("Current quality settings (OpenGL):\n");
+                    output.push_str(&format!("  TAA: {}\n", if r.is_taa_enabled() { "on" } else { "off" }));
+                    output.push_str(&format!("  SSR quality: {:?}\n", r.get_ssr_quality()));
+                    output.push_str(&format!("  CSM cascades: {}\n", r.get_csm_cascades()));
+                    output.push_str(&format!("  Volumetric: {} ({:?})\n", if r.is_volumetric_enabled() { "on" } else { "off" }, r.get_volumetric_quality()));
+                    output.push_str(&format!("  Auto-exposure: {}\n", if r.is_auto_exposure_enabled() { "on" } else { "off" }));
+                    found = true;
+                }
+                if !found {
+                    output.push_str("quality.current: unsupported backend");
+                }
+            } else {
+                output.push_str("no renderer available");
+            }
+            ctx.console.print(&output);
+            CommandResult::Ok(None)
+        },
+    ));
+
+    // Debug view commands
+    registry.register(Command::new(
+        "debug.view",
+        "Set debug visualization mode (lit|normals|depth|ssr|taa_velocity|csm_splits|exposure_histogram|volumetric|shadow_map|ssao|bloom)",
+        |ctx| {
+            let Some(mode) = ctx.args.first() else {
+                return CommandResult::Err("usage: debug.view <mode>".into());
+            };
+            let debug_view = match *mode {
+                "lit" => render::DebugView::Lit,
+                "normals" => render::DebugView::Normals,
+                "depth" => render::DebugView::Depth,
+                "ssr" => render::DebugView::SSR,
+                "taa_velocity" => render::DebugView::TAAVelocity,
+                "csm_splits" => render::DebugView::CSMSplits,
+                "exposure_histogram" => render::DebugView::ExposureHistogram,
+                "volumetric" => render::DebugView::Volumetric,
+                "shadow_map" => render::DebugView::ShadowMap,
+                "ssao" => render::DebugView::SSAO,
+                "bloom" => render::DebugView::Bloom,
+                _ => return CommandResult::Err("unknown debug view mode".into()),
+            };
+            let mut handled = false;
+            if let Some(renderer) = ctx.renderer.as_mut() {
+    let boxed: &mut Box<dyn Renderer> = &mut *renderer;
+                #[cfg(feature = "vulkan")]
+                if let Some(r) = boxed.downcast_mut::<crate::VulkanRenderer>() {
+                    r.set_debug_view(debug_view);
+                    ctx.console.print(format!("debug view: {mode}"));
+                    handled = true;
+                }
+                #[cfg(feature = "opengl")]
+                if let Some(r) = boxed.downcast_mut::<crate::OpenGlRenderer>() {
+                    r.set_debug_view(debug_view);
+                    ctx.console.print(format!("debug view: {mode}"));
+                    handled = true;
+                }
+                if !handled {
+                    ctx.console.error("debug view: unsupported backend");
+                }
             } else {
                 ctx.console.error("no renderer available");
             }
@@ -510,3 +1053,4 @@ pub fn create_default_registry() -> CommandRegistry {
 
     registry
 }
+

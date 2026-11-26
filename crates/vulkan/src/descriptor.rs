@@ -26,7 +26,53 @@ impl DescriptorSetLayout {
     }
 
     pub fn composite(device: &Device) -> Result<Self> {
-        let bindings = [sampler_binding(0), sampler_binding(1), sampler_binding(2)];
+        let bindings = [
+            sampler_binding(0), // hdr_input
+            sampler_binding(1), // bloom_input
+            sampler_binding(2), // ssao_input
+            sampler_binding(3), // ssr_input
+        ];
+        Self::from_bindings(device, &bindings)
+    }
+
+    pub fn taa(device: &Device) -> Result<Self> {
+        let bindings = [
+            sampler_binding(0), // current color
+            sampler_binding(1), // history
+            sampler_binding(2), // velocity
+            sampler_binding(3), // depth
+        ];
+        Self::from_bindings(device, &bindings)
+    }
+
+    pub fn ssr_blur(device: &Device) -> Result<Self> {
+        let bindings = [
+            sampler_binding(0), // ssr_color
+            sampler_binding(1), // depth_tex
+            sampler_binding(2), // normal_tex
+        ];
+        Self::from_bindings(device, &bindings)
+    }
+
+    pub fn ssr(device: &Device) -> Result<Self> {
+        let bindings = [
+            sampler_binding(0), // hdr_color
+            sampler_binding(1), // depth
+            sampler_binding(2), // normal
+            sampler_binding(3), // velocity
+            sampler_binding(4), // irradiance_map (cubemap)
+            sampler_binding(5), // prefiltered_map (cubemap)
+        ];
+        Self::from_bindings(device, &bindings)
+    }
+
+    pub fn volumetric(device: &Device) -> Result<Self> {
+        let bindings = [
+            sampler_binding(0), // hdr_color
+            sampler_binding(1), // depth
+            sampler_binding(2), // shadow_sampler (or CSM array)
+            sampler_binding(3), // velocity
+        ];
         Self::from_bindings(device, &bindings)
     }
 
@@ -151,6 +197,7 @@ pub fn update_composite(
     hdr: (vk::Sampler, vk::ImageView),
     bloom: (vk::Sampler, vk::ImageView),
     ssao: (vk::Sampler, vk::ImageView),
+    ssr: (vk::Sampler, vk::ImageView),
 ) {
     let hdr_info = [vk::DescriptorImageInfo::default()
         .sampler(hdr.0)
@@ -163,6 +210,10 @@ pub fn update_composite(
     let ssao_info = [vk::DescriptorImageInfo::default()
         .sampler(ssao.0)
         .image_view(ssao.1)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let ssr_info = [vk::DescriptorImageInfo::default()
+        .sampler(ssr.0)
+        .image_view(ssr.1)
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
     let writes = [
         vk::WriteDescriptorSet::default()
@@ -180,6 +231,168 @@ pub fn update_composite(
             .dst_binding(2)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .image_info(&ssao_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(3)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&ssr_info),
+    ];
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+}
+
+pub fn update_taa(
+    device: &Device,
+    set: vk::DescriptorSet,
+    current: (vk::Sampler, vk::ImageView),
+    history: (vk::Sampler, vk::ImageView),
+    velocity: (vk::Sampler, vk::ImageView),
+    depth: (vk::Sampler, vk::ImageView),
+) {
+    let current_info = [vk::DescriptorImageInfo::default()
+        .sampler(current.0)
+        .image_view(current.1)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let history_info = [vk::DescriptorImageInfo::default()
+        .sampler(history.0)
+        .image_view(history.1)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let velocity_info = [vk::DescriptorImageInfo::default()
+        .sampler(velocity.0)
+        .image_view(velocity.1)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let depth_info = [vk::DescriptorImageInfo::default()
+        .sampler(depth.0)
+        .image_view(depth.1)
+        .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&current_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&history_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(2)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&velocity_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(3)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&depth_info),
+    ];
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+}
+
+pub fn update_ssr(
+    device: &Device,
+    set: vk::DescriptorSet,
+    hdr_color: (vk::Sampler, vk::ImageView),
+    depth: (vk::Sampler, vk::ImageView),
+    normal: (vk::Sampler, vk::ImageView),
+    velocity: (vk::Sampler, vk::ImageView),
+    irradiance: (vk::Sampler, vk::ImageView),
+    prefiltered: (vk::Sampler, vk::ImageView),
+) {
+    let hdr_info = [vk::DescriptorImageInfo::default()
+        .sampler(hdr_color.0)
+        .image_view(hdr_color.1)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let depth_info = [vk::DescriptorImageInfo::default()
+        .sampler(depth.0)
+        .image_view(depth.1)
+        .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+    let normal_info = [vk::DescriptorImageInfo::default()
+        .sampler(normal.0)
+        .image_view(normal.1)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let velocity_info = [vk::DescriptorImageInfo::default()
+        .sampler(velocity.0)
+        .image_view(velocity.1)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let irradiance_info = [vk::DescriptorImageInfo::default()
+        .sampler(irradiance.0)
+        .image_view(irradiance.1)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let prefiltered_info = [vk::DescriptorImageInfo::default()
+        .sampler(prefiltered.0)
+        .image_view(prefiltered.1)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&hdr_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&depth_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(2)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&normal_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(3)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&velocity_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(4)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&irradiance_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(5)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&prefiltered_info),
+    ];
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+}
+
+pub fn update_ssr_blur(
+    device: &Device,
+    set: vk::DescriptorSet,
+    ssr_color: (vk::Sampler, vk::ImageView),
+    depth: (vk::Sampler, vk::ImageView),
+    normal: (vk::Sampler, vk::ImageView),
+) {
+    let color_info = [vk::DescriptorImageInfo::default()
+        .sampler(ssr_color.0)
+        .image_view(ssr_color.1)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let depth_info = [vk::DescriptorImageInfo::default()
+        .sampler(depth.0)
+        .image_view(depth.1)
+        .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+    let normal_info = [vk::DescriptorImageInfo::default()
+        .sampler(normal.0)
+        .image_view(normal.1)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&color_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&depth_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(2)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&normal_info),
     ];
     unsafe { device.update_descriptor_sets(&writes, &[]) };
 }
@@ -242,6 +455,55 @@ pub fn update_world(
             .dst_binding(4)
             .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
             .buffer_info(&buffer_info),
+    ];
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+}
+
+pub fn update_volumetric(
+    device: &Device,
+    set: vk::DescriptorSet,
+    hdr_color: (vk::Sampler, vk::ImageView),
+    depth: (vk::Sampler, vk::ImageView),
+    shadow: (vk::Sampler, vk::ImageView),
+    velocity: (vk::Sampler, vk::ImageView),
+) {
+    let hdr_info = [vk::DescriptorImageInfo::default()
+        .sampler(hdr_color.0)
+        .image_view(hdr_color.1)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let depth_info = [vk::DescriptorImageInfo::default()
+        .sampler(depth.0)
+        .image_view(depth.1)
+        .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+    let shadow_info = [vk::DescriptorImageInfo::default()
+        .sampler(shadow.0)
+        .image_view(shadow.1)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let velocity_info = [vk::DescriptorImageInfo::default()
+        .sampler(velocity.0)
+        .image_view(velocity.1)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&hdr_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&depth_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(2)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&shadow_info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(3)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&velocity_info),
     ];
     unsafe { device.update_descriptor_sets(&writes, &[]) };
 }

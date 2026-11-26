@@ -22,6 +22,7 @@ render = { workspace = true }
 platform = { workspace = true }
 opengl = { workspace = true, optional = true }
 anyhow = { workspace = true }
+downcast-rs = { workspace = true }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 vulkan = { workspace = true, optional = true }

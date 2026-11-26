@@ -1,7 +1,7 @@
 #version 450
 
 layout(binding = 0) uniform sampler2D world_sampler;
-layout(binding = 1) uniform sampler2D shadow_sampler;
+layout(binding = 1) uniform sampler2DArray shadow_sampler;  // CSM texture array
 layout(binding = 2) uniform samplerCube irradiance_map;
 layout(binding = 3) uniform samplerCube prefiltered_map;
 
@@ -16,6 +16,7 @@ layout(location = 2) in vec3 frag_pos;
 layout(location = 3) in vec2 frag_uv;
 layout(location = 4) in float frag_emission;
 layout(location = 5) in vec2 frag_material;
+layout(location = 6) in vec2 frag_velocity;
 
 layout(location = 0) out vec4 out_color;
 
@@ -62,17 +63,22 @@ vec2 env_brdf(float roughness, float NdotV) {
     return vec2(-1.04, 1.04) * a004 + r.zw;
 }
 
-// Normal-offset shadows: slide the lookup along the surface normal by roughly
-// one shadow texel at grazing angles. This removes acne on floors and walls
-// without a large constant depth bias that would detach contact shadows.
+// PCSS (Percentage-Closer Soft Shadows) for CSM cascades.
 float calc_shadow(vec3 pos, vec3 normal, vec3 light_dir) {
     float NdotL = max(dot(normal, light_dir), 0.0);
+    
+    // Use single cascade (main light VP) for now
+    // TODO: Implement proper CSM with descriptor set
+    mat4 cascade_vp = pc.light_vp;
+    int cascade = 0;
+    
+    // Shadow map resolution per cascade
     float shadow_size = float(textureSize(shadow_sampler, 0).x);
     float texel_world = 2.0 * max(pc.light_dir_he.w, 1.0) / shadow_size;
     float slope = sqrt(max(1.0 - NdotL * NdotL, 0.0)) / max(NdotL, 0.15);
     vec3 sample_pos = pos + normal * min(slope, 4.0) * texel_world;
 
-    vec4 lp = pc.light_vp * vec4(sample_pos, 1.0);
+    vec4 lp = cascade_vp * vec4(sample_pos, 1.0);
     vec3 proj = lp.xyz / lp.w;
     proj.xy = proj.xy * 0.5 + 0.5;
     if (proj.z > 1.0 || proj.z < 0.0) return 1.0;
@@ -81,14 +87,101 @@ float calc_shadow(vec3 pos, vec3 normal, vec3 light_dir) {
     vec2 texel = 1.0 / vec2(textureSize(shadow_sampler, 0));
     float bias = max(0.003 * (1.0 - NdotL), 0.001);
 
-    float shadow = 0.0;
-    for (int x = -1; x <= 1; x++) {
-        for (int y = -1; y <= 1; y++) {
-            float closest = texture(shadow_sampler, proj.xy + vec2(x, y) * texel).r;
-            shadow += (proj.z - bias > closest) ? 0.0 : 1.0;
+    // Sun angular diameter in radians (passed via pc.light_color.a)
+    float sun_angular_diameter = pc.light_color.a;
+    // Light size in world units at the shadow map plane
+    float light_size = sun_angular_diameter * pc.light_dir_he.w;
+
+    // --- Blocker search (7x7 kernel) ---
+    float blocker_depth_sum = 0.0;
+    int blocker_count = 0;
+    const int BLOCKER_SEARCH_RADIUS = 3;
+    for (int x = -BLOCKER_SEARCH_RADIUS; x <= BLOCKER_SEARCH_RADIUS; x++) {
+        for (int y = -BLOCKER_SEARCH_RADIUS; y <= BLOCKER_SEARCH_RADIUS; y++) {
+            vec2 offset = vec2(x, y) * texel;
+            float depth = texture(shadow_sampler, vec3(proj.xy + offset, float(cascade))).r;
+            if (depth < proj.z - bias) {
+                blocker_depth_sum += depth;
+                blocker_count++;
+            }
         }
     }
-    return shadow / 9.0;
+
+    // No blockers found - fully lit
+    if (blocker_count == 0) {
+        return 1.0;
+    }
+
+    // Average blocker depth
+    float avg_blocker_depth = blocker_depth_sum / float(blocker_count);
+
+    // --- Penumbra calculation ---
+    // penumbra = (receiver - blocker) * light_size / blocker
+    float penumbra = (proj.z - avg_blocker_depth) * light_size / avg_blocker_depth;
+    // Clamp penumbra to reasonable range (in shadow map texels)
+    float penumbra_texels = clamp(penumbra / texel_world, 0.0, 16.0);
+
+    // --- PCF with variable kernel size based on penumbra ---
+    // Base kernel radius scales with penumbra
+    int pcf_radius = int(ceil(penumbra_texels));
+    pcf_radius = clamp(pcf_radius, 1, 5); // Clamp to 1-5 texels for performance
+
+    float shadow = 0.0;
+    int samples = 0;
+    for (int x = -pcf_radius; x <= pcf_radius; x++) {
+        for (int y = -pcf_radius; y <= pcf_radius; y++) {
+            vec2 offset = vec2(x, y) * texel;
+            float closest = texture(shadow_sampler, vec3(proj.xy + offset, float(cascade))).r;
+            shadow += (proj.z - bias > closest) ? 0.0 : 1.0;
+            samples++;
+        }
+    }
+    return shadow / float(samples);
+}
+
+// Screen-space contact shadows for fine detail.
+// Requires depth buffer bound at binding 5 (scene_depth_sampler).
+// Ray marches from fragment towards light in screen space.
+float calc_contact_shadow(vec3 pos, vec3 normal, vec3 light_dir, sampler2D scene_depth_sampler) {
+    // Project fragment position to NDC
+    vec4 clip_pos = pc.mvp * vec4(pos, 1.0);
+    vec3 ndc = clip_pos.xyz / clip_pos.w;
+    
+    // Light direction in view space
+    vec4 light_view = pc.mvp * vec4(light_dir, 0.0);
+    vec3 light_ndc = normalize(light_view.xyz);
+    
+    // Step along light direction in NDC
+    const int MAX_STEPS = 16;
+    const float STEP_SIZE = 0.01;
+    float contact_shadow = 1.0;
+    
+    vec3 current_ndc = ndc;
+    for (int i = 0; i < MAX_STEPS; i++) {
+        current_ndc += light_ndc * STEP_SIZE;
+        
+        // Convert NDC to texture coordinates
+        vec2 uv = current_ndc.xy * 0.5 + 0.5;
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) break;
+        
+        // Sample scene depth
+        float scene_depth = texture(scene_depth_sampler, uv).r;
+        // scene_depth is in [0, 1] (Vulkan NDC depth)
+        float ray_depth = current_ndc.z * 0.5 + 0.5;
+        
+        // If ray is behind scene geometry, we're in shadow
+        if (ray_depth > scene_depth + 0.001) {
+            contact_shadow = 0.0;
+            break;
+        }
+        
+        // Early exit if ray is far behind
+        if (ray_depth > scene_depth + 0.01) {
+            contact_shadow *= 0.5;
+        }
+    }
+    
+    return contact_shadow;
 }
 
 // Directional light (sun) with PCF shadow
@@ -195,4 +288,33 @@ void main() {
     vec3 ambient = diffuse_ibl + specular_ibl;
 
     out_color = vec4(direct_light + ambient, 1.0);
+
+    // Debug views
+    if (pc.screen_and_debug.z == 3.0) { // SSR
+        out_color = vec4(1.0, 0.0, 0.0, 1.0); // Placeholder - SSR is in composite
+    } else if (pc.screen_and_debug.z == 4.0) { // TAA Velocity
+        out_color = vec4(frag_velocity * 2.0 + 0.5, 0.0, 1.0);
+    } else if (pc.screen_and_debug.z == 5.0) { // CSM Splits
+        // CSM visualization removed - using single cascade now
+        out_color = vec4(0.5, 0.5, 0.5, 1.0);
+    } else if (pc.screen_and_debug.z == 6.0) { // Exposure Histogram
+        // Show luminance as grayscale
+        float lum = dot(out_color.rgb, vec3(0.2126, 0.7152, 0.0722));
+        out_color = vec4(vec3(lum), 1.0);
+    } else if (pc.screen_and_debug.z == 7.0) { // Volumetric
+        out_color = vec4(1.0, 0.5, 0.0, 1.0); // Placeholder
+    } else if (pc.screen_and_debug.z == 8.0) { // Shadow Map
+        vec4 lp = pc.light_vp * vec4(frag_pos, 1.0);
+        vec3 proj = lp.xyz / lp.w;
+        proj.xy = proj.xy * 0.5 + 0.5;
+        float shadow_depth = 1.0;
+        if (proj.x >= 0.0 && proj.x <= 1.0 && proj.y >= 0.0 && proj.y <= 1.0 && proj.z >= 0.0 && proj.z <= 1.0) {
+            shadow_depth = texture(shadow_sampler, vec3(proj.xy, 0.0)).r;
+        }
+        out_color = vec4(vec3(shadow_depth), 1.0);
+    } else if (pc.screen_and_debug.z == 9.0) { // SSAO
+        out_color = vec4(1.0, 0.0, 1.0, 1.0); // Placeholder
+    } else if (pc.screen_and_debug.z == 10.0) { // Bloom
+        out_color = vec4(1.0, 1.0, 0.0, 1.0); // Placeholder
+    }
 }

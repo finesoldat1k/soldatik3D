@@ -111,7 +111,29 @@ impl LightUniformBuffer {
     /// Selecting the closest lights keeps the forward pass relevant in large
     /// levels without a light grid. Both backends call this helper, so the
     /// selection policy is centralized.
-    pub fn from_nearest(lights: &[Light], camera_position: Vec3) -> Self {
+    ///
+    /// Returns the light buffer and the selected light indices for use in the
+    /// next frame's hysteresis calculation.
+    pub fn from_nearest(lights: &[Light], camera_position: Vec3) -> (Self, [usize; MAX_LIGHTS]) {
+        Self::from_nearest_with_hysteresis(lights, camera_position, None)
+    }
+
+    /// Packs the nearest `MAX_LIGHTS` lights with hysteresis to prevent popping.
+    ///
+    /// If `previous_selection` is provided, lights are only swapped out when a
+    /// new light is at least `HYSTERESIS_FACTOR` (1.1 = 10%) closer than the
+    /// furthest currently selected light. This prevents flickering when the
+    /// camera moves near the boundary between lights.
+    ///
+    /// Returns the light buffer and the selected light indices for use in the
+    /// next frame's hysteresis calculation.
+    pub fn from_nearest_with_hysteresis(
+        lights: &[Light],
+        camera_position: Vec3,
+        previous_selection: Option<&[usize; MAX_LIGHTS]>,
+    ) -> (Self, [usize; MAX_LIGHTS]) {
+        const HYSTERESIS_FACTOR: f32 = 1.1; // 10% closer required to swap
+
         let mut buffer = Self::default();
         let mut nearest: Vec<(f32, usize)> = lights
             .iter()
@@ -119,17 +141,58 @@ impl LightUniformBuffer {
             .map(|(index, light)| (light.position.distance_squared(camera_position), index))
             .collect();
         nearest.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (slot, (_, index)) in nearest.iter().take(MAX_LIGHTS).enumerate() {
-            let light = lights[*index];
-            buffer.position_radius[slot] = [
-                light.position.x,
-                light.position.y,
-                light.position.z,
-                light.radius,
-            ];
-            buffer.color_intensity[slot] =
-                [light.color.x, light.color.y, light.color.z, light.intensity];
+
+        let mut selected_indices = [0usize; MAX_LIGHTS];
+        let mut selected_distances = [f32::INFINITY; MAX_LIGHTS];
+
+        if let Some(prev) = previous_selection {
+            // Start with previous selection, compute their current distances
+            for (slot, &idx) in prev.iter().enumerate() {
+                if idx < lights.len() {
+                    selected_indices[slot] = idx;
+                    selected_distances[slot] = lights[idx].position.distance_squared(camera_position);
+                }
+            }
+
+            // Try to improve selection with hysteresis
+            for (dist, idx) in nearest.iter() {
+                // Find the worst (furthest) currently selected light
+                let worst_slot = selected_distances
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                    .map(|(i, _)| i);
+
+                if let Some(worst_slot) = worst_slot {
+                    let worst_dist = selected_distances[worst_slot];
+                    // Only swap if new light is significantly closer
+                    if *dist < worst_dist / HYSTERESIS_FACTOR {
+                        selected_indices[worst_slot] = *idx;
+                        selected_distances[worst_slot] = *dist;
+                    }
+                }
+            }
+        } else {
+            // No previous selection, just take the nearest
+            for (slot, (dist, idx)) in nearest.iter().take(MAX_LIGHTS).enumerate() {
+                selected_indices[slot] = *idx;
+                selected_distances[slot] = *dist;
+            }
         }
-        buffer
+
+        for (slot, &idx) in selected_indices.iter().enumerate() {
+            if idx < lights.len() {
+                let light = lights[idx];
+                buffer.position_radius[slot] = [
+                    light.position.x,
+                    light.position.y,
+                    light.position.z,
+                    light.radius,
+                ];
+                buffer.color_intensity[slot] =
+                    [light.color.x, light.color.y, light.color.z, light.intensity];
+            }
+        }
+        (buffer, selected_indices)
     }
 }

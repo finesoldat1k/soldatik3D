@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use anyhow::{Result, anyhow, bail};
-use glam::{Mat4, Vec2, Vec4};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use glow::HasContext;
 
 pub struct ShaderProgram {
@@ -90,6 +90,24 @@ impl ShaderProgram {
     pub fn set_vec2(&mut self, gl: &glow::Context, name: &str, value: Vec2) {
         if let Some(location) = self.uniform_location(gl, name) {
             unsafe { gl.uniform_2_f32_slice(Some(&location), &value.to_array()) };
+        }
+    }
+
+    pub fn set_vec3(&mut self, gl: &glow::Context, name: &str, value: Vec3) {
+        if let Some(location) = self.uniform_location(gl, name) {
+            unsafe { gl.uniform_3_f32_slice(Some(&location), &value.to_array()) };
+        }
+    }
+
+    pub fn set_float(&mut self, gl: &glow::Context, name: &str, value: f32) {
+        if let Some(location) = self.uniform_location(gl, name) {
+            unsafe { gl.uniform_1_f32(Some(&location), value) };
+        }
+    }
+
+    pub fn set_int(&mut self, gl: &glow::Context, name: &str, value: i32) {
+        if let Some(location) = self.uniform_location(gl, name) {
+            unsafe { gl.uniform_1_i32(Some(&location), value) };
         }
     }
 

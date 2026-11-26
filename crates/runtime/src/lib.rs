@@ -51,6 +51,12 @@ pub use scene::{Camera, CameraId, CameraRig, NamedCamera, Scene, World};
 pub use ui;
 pub use ui::{Ui, UiDrawList, UiVertex};
 
+#[cfg(feature = "vulkan")]
+pub use vulkan::VulkanRenderer;
+
+#[cfg(feature = "opengl")]
+pub use opengl::OpenGlRenderer;
+
 use anyhow::Result;
 
 /// Creates the platform event loop and runs `game` until the window is closed.

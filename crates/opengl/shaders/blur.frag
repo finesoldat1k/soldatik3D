@@ -1,4 +1,6 @@
-#version 330 core
+#version 300 es
+
+precision highp float;
 
 uniform sampler2D blur_input;
 uniform vec2 u_direction;
